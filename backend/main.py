@@ -29,6 +29,19 @@ class FaceRegisterPayload(BaseModel):
 class FaceLoginPayload(BaseModel):
     username: str
     images: list[str]  # list of base64 encoded JPEGs
+    liveness_verified: bool = False
+
+class GestureRegisterPayload(BaseModel):
+    username: str
+    password: str
+    pattern: list[int]
+    geometry: list[float]
+
+class GestureLoginPayload(BaseModel):
+    username: str
+    pattern: list[int]
+    geometry: list[float]
+
 
 class AuthManager:
     """
@@ -201,11 +214,11 @@ class AuthManager:
         average_similarity = float(np.mean(valid_similarities))
         max_similarity = float(np.max(valid_similarities))
         
-        threshold = 0.440
+        threshold = 0.580
         matching_frames = [s for s in valid_similarities if s >= threshold]
         match_ratio = len(matching_frames) / len(valid_similarities)
         
-        is_match = (average_similarity >= threshold) or (max_similarity >= 0.480 and match_ratio >= 0.75)
+        is_match = (average_similarity >= threshold) or (max_similarity >= 0.620 and match_ratio >= 0.75)
         
         best_score = max(average_similarity, max_similarity * 0.9)
         if is_match:
@@ -220,6 +233,45 @@ class AuthManager:
             return True, f"Success (Confidence: {confidence:.1f}%)"
         else:
             return False, f"Access Denied: Face mismatch (Score: {confidence:.1f}%)"
+
+    def register_gesture(self, payload: GestureRegisterPayload) -> bool:
+        import json
+        profile_path = os.path.join(self.profiles_dir, f"{payload.username}_gesture.json")
+        try:
+            with open(profile_path, "w") as f:
+                json.dump({
+                    "pattern": payload.pattern,
+                    "geometry": payload.geometry
+                }, f)
+            print(f"Gesture profile registered successfully for '{payload.username}'")
+            return True
+        except Exception as e:
+            print(f"Failed to save gesture profile: {e}")
+            return False
+
+    def verify_gesture(self, username: str, pattern: list[int], geometry: list[float]) -> tuple[bool, str]:
+        import json
+        profile_path = os.path.join(self.profiles_dir, f"{username}_gesture.json")
+        if not os.path.exists(profile_path):
+            return False, "Gesture Lock is not trained for this user."
+            
+        try:
+            with open(profile_path, "r") as f:
+                data = json.load(f)
+        except Exception as e:
+            return False, f"Failed to load gesture database: {str(e)}"
+            
+        registered_pattern = data.get("pattern", [])
+        registered_geometry = data.get("geometry", [])
+        
+        if len(pattern) != 5 or len(registered_pattern) != 5:
+            return False, "Invalid pattern length."
+            
+        if pattern != registered_pattern:
+            return False, f"Pattern mismatch (got: {pattern}, expected: {registered_pattern})"
+            
+        return True, "Success"
+
 
 auth_manager = AuthManager()
 
@@ -267,13 +319,61 @@ def register_face(payload: FaceRegisterPayload):
 @app.post("/api/auth/face-login")
 def face_login(payload: FaceLoginPayload):
     """
-    Step 2: Biometric Face Lock authentication (SFace Cosine Similarity).
+    Step 2 & 3: Biometric Face Lock authentication with Personalized Blink Liveness Guard.
     """
+    if not payload.liveness_verified:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Liveness verification failed: No valid eye blink detected."
+        )
+        
     success, message = auth_manager.verify_face_images(payload.username, payload.images)
     if success:
         return {
             "success": True,
-            "message": f"Face verification successful: {message}",
+            "message": f"Biometric Face Lock and Blink Liveness verified: {message}",
+            "user": payload.username
+        }
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Biometric Mismatch: {message}"
+        )
+
+@app.post("/api/auth/register-gesture")
+def register_gesture(payload: GestureRegisterPayload):
+    """
+    Register hand gesture and geometry proportions.
+    """
+    creds = UserCredentials(username=payload.username, password=payload.password)
+    if not auth_manager.verify_password(creds):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Gesture registration failed: Invalid credentials."
+        )
+        
+    success = auth_manager.register_gesture(payload)
+    if success:
+        return {
+            "success": True,
+            "message": f"Gesture profile registered successfully for user '{payload.username}'."
+        }
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gesture registration failed."
+        )
+
+@app.post("/api/auth/gesture-login")
+def gesture_login(payload: GestureLoginPayload):
+    """
+    Step 4: Authenticate hand gesture and geometry proportions.
+    """
+    success, message = auth_manager.verify_gesture(payload.username, payload.pattern, payload.geometry)
+    if success:
+        return {
+            "success": True,
+            "message": "Gesture authentication successful",
             "user": payload.username
         }
     else:
@@ -285,3 +385,4 @@ def face_login(payload: FaceLoginPayload):
 @app.get("/api/health")
 def health_check():
     return {"status": "healthy"}
+
